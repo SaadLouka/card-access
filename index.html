@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="Card Access">
+<meta name="theme-color" content="#2563eb">
+<link rel="apple-touch-icon" href="icon.png">
+<link rel="manifest" href="manifest.json">
+<title>Card Access</title>
+<!-- MQTT library: lets the app talk to the EMQX cloud broker over secure WebSocket -->
+<script src="https://unpkg.com/mqtt@5/dist/mqtt.min.js"></script>
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;font-family:-apple-system,system-ui,sans-serif;background:#f3f4f6;color:#111}
+header{position:sticky;top:0;background:#2563eb;color:#fff;padding:calc(env(safe-area-inset-top) + 12px) 16px 12px;display:flex;align-items:center;justify-content:space-between;z-index:2}
+header h1{font-size:20px;margin:0}
+.dot{font-size:13px;display:flex;align-items:center;gap:6px}
+.dot i{width:10px;height:10px;border-radius:50%;background:#9ca3af;display:inline-block}
+main{padding:14px 14px calc(env(safe-area-inset-bottom) + 84px)}
+.card{background:#fff;border-radius:14px;padding:14px;margin-bottom:14px;box-shadow:0 1px 2px rgba(0,0,0,.06)}
+h2{font-size:13px;color:#6b7280;text-transform:uppercase;letter-spacing:.05em;margin:18px 4px 8px}
+.row{display:flex;gap:8px}
+input[type=text],input[type=password],input[type=number]{flex:1;min-width:0;width:100%;padding:12px;font-size:16px;border:1px solid #d1d5db;border-radius:10px}
+label{display:block;font-size:13px;color:#6b7280;margin:10px 2px 4px}
+button{padding:12px 16px;font-size:16px;border:0;border-radius:10px;background:#2563eb;color:#fff;font-weight:600}
+button:active{opacity:.7}
+button:disabled{opacity:.4}
+button.small{padding:6px 12px;font-size:14px}
+button.del{background:#fee2e2;color:#b91c1c}
+button.grey{background:#e5e7eb;color:#111}
+button.wide{width:100%;margin-top:14px}
+#st{padding:14px;border-radius:12px;font-size:16px;margin-bottom:14px;background:#e5e7eb}
+.item{display:flex;align-items:center;justify-content:space-between;padding:10px 0;border-bottom:1px solid #f1f5f9}
+.item:last-child{border-bottom:0}
+.uid{font-family:ui-monospace,monospace;font-size:12px;color:#6b7280}
+.log div{font-family:ui-monospace,monospace;font-size:12px;padding:5px 0;border-bottom:1px solid #f1f5f9}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.snd{background:#fff;color:#111;border:1px solid #e5e7eb;padding:14px 12px;text-align:left;font-weight:500;min-height:68px}
+.snd b{display:block;color:#2563eb;font-size:13px;margin-bottom:4px}
+.snd.on{background:#dbeafe;border-color:#2563eb}
+input[type=range]{width:100%}
+.note{font-size:13px;color:#6b7280;line-height:1.4}
+#cmsg{margin-top:10px;font-size:14px}
+nav{position:fixed;bottom:0;left:0;right:0;background:#fff;border-top:1px solid #e5e7eb;display:flex;padding-bottom:env(safe-area-inset-bottom)}
+nav button{flex:1;background:none;color:#6b7280;border-radius:0;padding:10px 0 8px;font-size:12px;font-weight:500}
+nav button span{display:block;font-size:22px}
+nav button.act{color:#2563eb}
+.hide{display:none}
+</style></head><body>
+<header><h1>Card Access</h1><div class="dot"><i id="dot"></i><span id="conn">Offline</span></div></header>
+<main>
+
+<section id="tCards">
+ <div id="st">Waiting for the device...</div>
+ <div class="card"><div class="row"><input id="nm" type="text" maxlength="20" placeholder="Name (optional)"><button id="enrollBtn" onclick="enroll()">Enroll</button></div></div>
+ <h2>Enrolled cards (<span id="cnt">0</span>)</h2>
+ <div class="card" id="tb"><div class="item">No data yet</div></div>
+ <h2>Recent activity</h2>
+ <div class="card log" id="ev"><div>No data yet</div></div>
+</section>
+
+<section id="tSounds" class="hide">
+ <h2>Volume <span id="vt"></span></h2>
+ <div class="card"><input id="vol" type="range" min="0" max="100" step="5" oninput="vt.textContent=this.value+'%'" onchange="send({cmd:'volume',v:+this.value})"></div>
+ <h2>Tap to play on the speaker</h2>
+ <div class="grid" id="sg"><div class="note">Sounds appear when the device is connected.</div></div>
+</section>
+
+<section id="tSettings" class="hide">
+ <h2>Cloud connection</h2>
+ <div class="card">
+  <label>Broker address</label><input id="sHost" type="text" autocapitalize="off" autocorrect="off">
+  <label>WebSocket TLS port</label><input id="sPort" type="number">
+  <label>Username</label><input id="sUser" type="text" autocapitalize="off" autocorrect="off">
+  <label>Password</label><input id="sPass" type="password">
+  <button class="wide" onclick="saveSettings()">Save &amp; connect</button>
+  <div id="cmsg"></div>
+ </div>
+ <p class="note">The password is saved only on this phone. Use the <b>phoneapp</b> login you created in EMQX.</p>
+</section>
+
+</main>
+<nav>
+ <button id="bCards" class="act" onclick="tab('Cards')"><span>&#128179;</span>Cards</button>
+ <button id="bSounds" onclick="tab('Sounds')"><span>&#128266;</span>Sounds</button>
+ <button id="bSettings" onclick="tab('Settings')"><span>&#9881;&#65039;</span>Settings</button>
+</nav>
+
+<script>
+// ---------- Settings (saved on this phone only) ----------
+const DEFAULTS = {host:'ob4e1b11.ala.asia-southeast1.emqxsl.com', port:8084, user:'phoneapp', pass:''};
+let cfg = Object.assign({}, DEFAULTS, JSON.parse(localStorage.getItem('ca_cfg') || '{}'));
+
+const T_STATUS = 'cardaccess/status', T_ONLINE = 'cardaccess/online', T_CMD = 'cardaccess/cmd';
+let client = null, devOnline = false, state = null, enrollEnd = 0, soundsBuilt = false;
+
+function $(id){ return document.getElementById(id); }
+
+function tab(t){
+  for (const n of ['Cards','Sounds','Settings']) {
+    $('t'+n).classList.toggle('hide', n !== t);
+    $('b'+n).classList.toggle('act', n === t);
+  }
+}
+
+function fillSettings(){ sHost.value=cfg.host; sPort.value=cfg.port; sUser.value=cfg.user; sPass.value=cfg.pass; }
+
+function saveSettings(){
+  cfg = {host:sHost.value.trim(), port:+sPort.value || 8084, user:sUser.value.trim(), pass:sPass.value};
+  localStorage.setItem('ca_cfg', JSON.stringify(cfg));
+  sPass.blur();
+  connect();
+}
+
+// ---------- Connection ----------
+function setConn(text, color){ conn.textContent = text; dot.style.background = color; }
+
+function updateConn(){
+  if (!client || !client.connected) { setConn('Offline', '#9ca3af'); }
+  else if (devOnline) { setConn('Device online', '#22c55e'); cmsg.textContent = 'Connected.'; }
+  else { setConn('Device offline', '#ef4444'); }
+  render();
+}
+
+function connect(){
+  if (typeof mqtt === 'undefined') { setConn('No internet', '#9ca3af'); cmsg.textContent = 'Could not load the MQTT library - check your internet.'; return; }
+  if (client) { client.end(true); client = null; }
+  devOnline = false;
+  if (!cfg.pass) { setConn('Not set up', '#ef4444'); cmsg.textContent = 'Enter the password, then tap Save & connect.'; tab('Settings'); return; }
+
+  setConn('Connecting...', '#f59e0b');
+  cmsg.textContent = 'Connecting...';
+  client = mqtt.connect('wss://' + cfg.host + ':' + cfg.port + '/mqtt', {
+    username: cfg.user,
+    password: cfg.pass,
+    clientId: 'phone-' + Math.random().toString(16).slice(2, 10),
+    reconnectPeriod: 3000,
+    connectTimeout: 10000,
+    clean: true
+  });
+  client.on('connect', () => {
+    client.subscribe([T_STATUS, T_ONLINE]);
+    client.publish(T_CMD, JSON.stringify({cmd:'refresh'}));
+    updateConn();
+  });
+  client.on('reconnect', () => setConn('Reconnecting...', '#f59e0b'));
+  client.on('close', updateConn);
+  client.on('offline', updateConn);
+  client.on('error', e => {
+    const m = String(e && e.message || e);
+    cmsg.textContent = /auth|password|username/i.test(m) ? 'Wrong username or password.' : ('Error: ' + m);
+    setConn('Error', '#ef4444');
+  });
+  client.on('message', (topic, msg) => {
+    const s = msg.toString();
+    if (topic === T_ONLINE) { devOnline = (s === '1'); updateConn(); return; }
+    try {
+      state = JSON.parse(s);
+      enrollEnd = state.enroll ? Date.now() + state.left * 1000 : 0;
+      render();
+    } catch (e) {}
+  });
+}
+
+function send(obj){
+  if (client && client.connected && devOnline) client.publish(T_CMD, JSON.stringify(obj));
+  else alert(client && client.connected ? 'The device is offline.' : 'Not connected to the cloud.');
+}
+
+// ---------- Actions ----------
+function enroll(){ send({cmd:'enroll', name:nm.value}); nm.value=''; nm.blur(); }
+function cancelE(){ send({cmd:'cancel'}); }
+function del(u, n){ if (confirm('Delete ' + n + '?')) send({cmd:'delete', uid:u}); }
+function play(i, b){ b.classList.add('on'); send({cmd:'play', i:i}); setTimeout(() => b.classList.remove('on'), 1500); }
+function nice(s){ return s.replace(/_/g, ' ').replace(/^./, c => c.toUpperCase()); }
+
+// ---------- Screen ----------
+function render(){
+  const ok = client && client.connected;
+  if (!ok) { st.textContent = 'Not connected to the cloud. Check your internet or Settings.'; st.style.background = '#e5e7eb'; }
+  else if (!devOnline) { st.textContent = 'Device is offline (no power or no Wi-Fi). Showing the last known data.'; st.style.background = '#fee2e2'; }
+  else if (!state) { st.textContent = 'Waiting for the device...'; st.style.background = '#e5e7eb'; }
+  else if (!state.reader) { st.textContent = 'Card reader not connected - check the PN532 (reconnecting...)'; st.style.background = '#fee2e2'; }
+  else if (enrollEnd > Date.now()) {
+    st.innerHTML = 'Tap the card on the reader now... ' + Math.ceil((enrollEnd - Date.now()) / 1000) + ' s &nbsp;<button class="small grey" onclick="cancelE()">Cancel</button>';
+    st.style.background = '#fef3c7';
+  }
+  else { st.textContent = 'Ready. Type a name and tap Enroll to add a card.'; st.style.background = '#e0e7ff'; }
+
+  if (!state) return;
+  cnt.textContent = state.cards.length;
+  tb.innerHTML = state.cards.length ? state.cards.map(c =>
+    '<div class="item"><div><div>' + c.name + '</div><div class="uid">' + c.uid + '</div></div>' +
+    '<button class="small del" onclick="del(\'' + c.uid + '\',\'' + c.name + '\')">Delete</button></div>').join('')
+    : '<div class="item">No cards yet</div>';
+  ev.innerHTML = state.events.map(e => '<div>' + e + '</div>').join('') || '<div>No activity yet</div>';
+  if (!soundsBuilt && state.sounds) {
+    sg.innerHTML = state.sounds.map((n, i) => '<button class="snd" onclick="play(' + i + ',this)"><b>' + (i + 1) + '</b>' + nice(n) + '</button>').join('');
+    soundsBuilt = true;
+  }
+  if (document.activeElement !== vol) { vol.value = state.volume; vt.textContent = state.volume + '%'; }
+}
+
+// countdown while enrolling
+setInterval(() => { if (enrollEnd) render(); }, 1000);
+
+fillSettings();
+connect();
+</script>
+</body></html>
