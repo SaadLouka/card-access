@@ -48,6 +48,13 @@ nav button{flex:1;background:none;color:#6b7280;border-radius:0;padding:10px 0 8
 nav button span{display:block;font-size:22px}
 nav button.act{color:#2563eb}
 .hide{display:none}
+#ptt{display:block;margin:30px auto 16px;width:190px;height:190px;border-radius:50%;font-size:20px;line-height:1.3;
+  background:#2563eb;box-shadow:0 8px 24px rgba(37,99,235,.35);
+  -webkit-user-select:none;user-select:none;-webkit-touch-callout:none;touch-action:none}
+#ptt.on{background:#dc2626;box-shadow:0 0 0 14px rgba(220,38,38,.18);transform:scale(1.05)}
+#ptt span{display:block;font-size:44px}
+#tstat{text-align:center;font-size:16px;min-height:24px}
+#tTalk{-webkit-user-select:none;user-select:none}
 </style></head><body>
 <header><h1>Card Access</h1><div class="dot"><i id="dot"></i><span id="conn">Offline</span></div></header>
 <main>
@@ -68,6 +75,12 @@ nav button.act{color:#2563eb}
  <div class="grid" id="sg"><div class="note">Sounds appear when the device is connected.</div></div>
 </section>
 
+<section id="tTalk" class="hide">
+ <button id="ptt"><span>&#127908;</span>Hold to talk</button>
+ <div id="tstat">Hold the button and speak. Release to stop.</div>
+ <p class="note" style="text-align:center">Your voice plays on the device speaker (max 15 s each time).<br>The first time, allow the microphone.</p>
+</section>
+
 <section id="tSettings" class="hide">
  <h2>Cloud connection</h2>
  <div class="card">
@@ -85,6 +98,7 @@ nav button.act{color:#2563eb}
 <nav>
  <button id="bCards" class="act" onclick="tab('Cards')"><span>&#128179;</span>Cards</button>
  <button id="bSounds" onclick="tab('Sounds')"><span>&#128266;</span>Sounds</button>
+ <button id="bTalk" onclick="tab('Talk')"><span>&#127908;</span>Talk</button>
  <button id="bSettings" onclick="tab('Settings')"><span>&#9881;&#65039;</span>Settings</button>
 </nav>
 
@@ -93,13 +107,13 @@ nav button.act{color:#2563eb}
 const DEFAULTS = {host:'ob4e1b11.ala.asia-southeast1.emqxsl.com', port:8084, user:'phoneapp', pass:''};
 let cfg = Object.assign({}, DEFAULTS, JSON.parse(localStorage.getItem('ca_cfg') || '{}'));
 
-const T_STATUS = 'cardaccess/status', T_ONLINE = 'cardaccess/online', T_CMD = 'cardaccess/cmd';
+const T_STATUS = 'cardaccess/status', T_ONLINE = 'cardaccess/online', T_CMD = 'cardaccess/cmd', T_TALK = 'cardaccess/talk';
 let client = null, devOnline = false, state = null, enrollEnd = 0, soundsBuilt = false;
 
 function $(id){ return document.getElementById(id); }
 
 function tab(t){
-  for (const n of ['Cards','Sounds','Settings']) {
+  for (const n of ['Cards','Sounds','Talk','Settings']) {
     $('t'+n).classList.toggle('hide', n !== t);
     $('b'+n).classList.toggle('act', n === t);
   }
@@ -202,6 +216,81 @@ function render(){
   }
   if (document.activeElement !== vol) { vol.value = state.volume; vt.textContent = state.volume + '%'; }
 }
+
+// ---------- Push-to-talk ----------
+// Records the phone mic at 8 kHz and sends 0.2 s pieces while the button is held.
+const TALK_RATE = 8000, PIECE = 1600, MAX_TALK_MS = 15000;
+let micStream = null, actx = null, srcNode = null, proc = null;
+let pressed = false, talking = false, pcm = [], acc = 0, accN = 0, pos = 0, ratio = 6, talkT0 = 0, talkTimer = null, tickTimer = null, idleTimer = null;
+
+function sendPiece(samples){
+  const bytes = new Uint8Array(samples.length * 2);
+  const dv = new DataView(bytes.buffer);
+  for (let i = 0; i < samples.length; i++) {
+    const s = Math.max(-1, Math.min(1, samples[i]));
+    dv.setInt16(i * 2, Math.round(s * 32767), true);
+  }
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  client.publish(T_TALK, 'D:' + btoa(bin));
+}
+
+async function talkStart(ev){
+  ev.preventDefault();
+  if (talking) return;
+  if (!(client && client.connected && devOnline)) { tstat.textContent = 'Device is not online.'; return; }
+  try {
+    if (!actx) actx = new (window.AudioContext || window.webkitAudioContext)();
+    await actx.resume();
+    if (!micStream) micStream = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true, noiseSuppression:true, autoGainControl:true}});
+  } catch (e) {
+    tstat.textContent = 'Microphone not allowed. Check iPhone Settings > Safari > Microphone.';
+    return;
+  }
+  if (!pressed) { tstat.textContent = 'Microphone ready. Now hold the button and speak.'; return; }
+  clearTimeout(idleTimer);
+  talking = true; pcm = []; acc = 0; accN = 0; pos = 0;
+  ratio = actx.sampleRate / TALK_RATE;
+  client.publish(T_TALK, 'S');
+
+  srcNode = actx.createMediaStreamSource(micStream);
+  proc = actx.createScriptProcessor(4096, 1, 1);
+  proc.onaudioprocess = e => {
+    if (!talking) return;
+    const d = e.inputBuffer.getChannelData(0);
+    for (let i = 0; i < d.length; i++) {          // average down to 8 kHz
+      acc += d[i]; accN++; pos += 1;
+      if (pos >= ratio) { pos -= ratio; pcm.push(acc / accN); acc = 0; accN = 0; }
+    }
+    while (pcm.length >= PIECE) sendPiece(pcm.splice(0, PIECE));
+  };
+  srcNode.connect(proc);
+  proc.connect(actx.destination);
+
+  ptt.classList.add('on');
+  talkT0 = Date.now();
+  tstat.textContent = 'Talking... 0 s';
+  tickTimer = setInterval(() => { tstat.textContent = 'Talking... ' + Math.floor((Date.now() - talkT0) / 1000) + ' s'; }, 250);
+  talkTimer = setTimeout(talkEnd, MAX_TALK_MS);
+}
+
+function talkEnd(){
+  if (!talking) return;
+  talking = false;
+  clearTimeout(talkTimer); clearInterval(tickTimer);
+  if (pcm.length) sendPiece(pcm.splice(0));
+  if (client && client.connected) client.publish(T_TALK, 'E');
+  try { srcNode.disconnect(); proc.disconnect(); } catch (e) {}
+  ptt.classList.remove('on');
+  tstat.textContent = 'Sent. Hold again to talk.';
+  // release the microphone after 60 s without talking
+  idleTimer = setTimeout(() => { if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; } }, 60000);
+}
+
+ptt.addEventListener('pointerdown', e => { pressed = true; ptt.setPointerCapture && ptt.setPointerCapture(e.pointerId); talkStart(e); });
+ptt.addEventListener('pointerup', () => { pressed = false; talkEnd(); });
+ptt.addEventListener('pointercancel', () => { pressed = false; talkEnd(); });
+ptt.addEventListener('contextmenu', e => e.preventDefault());
 
 // countdown while enrolling
 setInterval(() => { if (enrollEnd) render(); }, 1000);
