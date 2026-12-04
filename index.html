@@ -252,11 +252,16 @@ async function talkStart(ev){
   if (talking) return;
   if (!(client && client.connected && devOnline)) { tstat.textContent = 'Device is not online.'; return; }
   try {
+    setAudioMode('play-and-record');      // iPhone must be in record mode to use the mic
     getCtx();
     await actx.resume();
     if (!micStream) micStream = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true, noiseSuppression:true, autoGainControl:true}});
   } catch (e) {
-    tstat.textContent = 'Microphone not allowed. Check iPhone Settings > Safari > Microphone.';
+    const name = (e && e.name) || 'Error';
+    tstat.textContent = name === 'NotAllowedError'
+      ? 'Microphone blocked. iPhone Settings > Apps > Safari > Microphone > Ask (or Allow), then reopen the app.'
+      : 'Microphone error: ' + name + ' - close the app and open it again.';
+    if (listening) setAudioMode('playback');
     return;
   }
   if (!pressed) { tstat.textContent = 'Microphone ready. Now hold the button and speak.'; return; }
@@ -295,7 +300,10 @@ function talkEnd(){
   try { srcNode.disconnect(); proc.disconnect(); } catch (e) {}
   ptt.classList.remove('on');
   tstat.textContent = 'Sent. Hold again to talk.';
-  if (listening && micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
+  if (listening) {                        // back to loudspeaker mode for Listen
+    if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
+    setAudioMode('playback');
+  }
   // release the microphone after 60 s without talking
   idleTimer = setTimeout(() => { if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; } }, 60000);
 }
@@ -314,6 +322,11 @@ for (let u = 0; u < 256; u++) {                 // mu-law -> linear table
   ULAW[u] = (sign ? -s : s) / 32768;
 }
 
+// iPhone audio mode: 'playback' = loud speaker (Listen), 'play-and-record' = mic allowed (Talk)
+function setAudioMode(mode){
+  try { if (navigator.audioSession) navigator.audioSession.type = mode; } catch (e) {}
+}
+
 function getCtx(){
   if (!actx) actx = new (window.AudioContext || window.webkitAudioContext)();
   return actx;
@@ -323,7 +336,7 @@ function toggleListen(){ listening ? stopListen() : startListen(); }
 
 async function startListen(){
   if (!(client && client.connected && devOnline)) { lstat.textContent = 'Device is not online.'; return; }
-  try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (e) {}
+  if (!talking) setAudioMode('playback');
   const ctx = getCtx();
   try { await ctx.resume(); } catch (e) {}
   listening = true;
@@ -343,6 +356,7 @@ async function startListen(){
 
 function stopListen(){
   listening = false;
+  setAudioMode('auto');
   clearInterval(listenKeep); clearInterval(listenClock);
   if (client && client.connected) {
     client.publish(T_CMD, JSON.stringify({cmd:'listen', on:0}));
@@ -354,7 +368,7 @@ function stopListen(){
   lvl.style.width = '0';
 }
 
-// one 0.2 s piece of sound from the device: decode, resample, schedule
+// one 0.1 s piece of sound from the device: decode, resample, schedule
 function playPiece(s){
   if (!listening || !s.startsWith('D:')) return;
   const ctx = getCtx();
@@ -372,8 +386,8 @@ function playPiece(s){
     d[j] = a + (b - a) * fr;
   }
   const now = ctx.currentTime;
-  if (nextTime < now + 0.05) nextTime = now + 0.35;   // (re)start with a small safety buffer
-  if (nextTime - now > 1.5) return;                     // too far behind: skip to catch up
+  if (nextTime < now + 0.02) nextTime = now + 0.2;    // (re)start with a small safety buffer
+  if (nextTime - now > 0.7) return;                     // too far behind: skip to catch up
   const src = ctx.createBufferSource();
   src.buffer = buf;
   src.connect(ctx.destination);
