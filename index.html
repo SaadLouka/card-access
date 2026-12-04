@@ -55,6 +55,11 @@ nav button.act{color:#2563eb}
 #ptt span{display:block;font-size:44px}
 #tstat{text-align:center;font-size:16px;min-height:24px}
 #tTalk{-webkit-user-select:none;user-select:none}
+#lsn{width:100%;font-size:18px;background:#e5e7eb;color:#111;padding:16px}
+#lsn.on{background:#16a34a;color:#fff}
+.meter{height:8px;background:#e5e7eb;border-radius:4px;overflow:hidden;margin-top:12px}
+.meter i{display:block;height:100%;width:0;background:#16a34a;transition:width .1s}
+#lstat{text-align:center;margin-top:10px}
 </style></head><body>
 <header><h1>Card Access</h1><div class="dot"><i id="dot"></i><span id="conn">Offline</span></div></header>
 <main>
@@ -76,6 +81,11 @@ nav button.act{color:#2563eb}
 </section>
 
 <section id="tTalk" class="hide">
+ <div class="card">
+  <button id="lsn" onclick="toggleListen()">&#127911; Listen: OFF</button>
+  <div class="meter"><i id="lvl"></i></div>
+  <div id="lstat" class="note">Tap to hear around the device. Tap again to stop.</div>
+ </div>
  <button id="ptt"><span>&#127908;</span>Hold to talk</button>
  <div id="tstat">Hold the button and speak. Release to stop.</div>
  <p class="note" style="text-align:center">Your voice plays on the device speaker (max 15 s each time).<br>The first time, allow the microphone.</p>
@@ -107,7 +117,7 @@ nav button.act{color:#2563eb}
 const DEFAULTS = {host:'ob4e1b11.ala.asia-southeast1.emqxsl.com', port:8084, user:'phoneapp', pass:''};
 let cfg = Object.assign({}, DEFAULTS, JSON.parse(localStorage.getItem('ca_cfg') || '{}'));
 
-const T_STATUS = 'cardaccess/status', T_ONLINE = 'cardaccess/online', T_CMD = 'cardaccess/cmd', T_TALK = 'cardaccess/talk';
+const T_STATUS = 'cardaccess/status', T_ONLINE = 'cardaccess/online', T_CMD = 'cardaccess/cmd', T_TALK = 'cardaccess/talk', T_LISTEN = 'cardaccess/listen';
 let client = null, devOnline = false, state = null, enrollEnd = 0, soundsBuilt = false;
 
 function $(id){ return document.getElementById(id); }
@@ -157,6 +167,7 @@ function connect(){
   client.on('connect', () => {
     client.subscribe([T_STATUS, T_ONLINE]);
     client.publish(T_CMD, JSON.stringify({cmd:'refresh'}));
+    if (listening) { client.subscribe(T_LISTEN); client.publish(T_CMD, JSON.stringify({cmd:'listen', on:1})); }
     updateConn();
   });
   client.on('reconnect', () => setConn('Reconnecting...', '#f59e0b'));
@@ -170,6 +181,7 @@ function connect(){
   client.on('message', (topic, msg) => {
     const s = msg.toString();
     if (topic === T_ONLINE) { devOnline = (s === '1'); updateConn(); return; }
+    if (topic === T_LISTEN) { playPiece(s); return; }
     try {
       state = JSON.parse(s);
       enrollEnd = state.enroll ? Date.now() + state.left * 1000 : 0;
@@ -240,7 +252,7 @@ async function talkStart(ev){
   if (talking) return;
   if (!(client && client.connected && devOnline)) { tstat.textContent = 'Device is not online.'; return; }
   try {
-    if (!actx) actx = new (window.AudioContext || window.webkitAudioContext)();
+    getCtx();
     await actx.resume();
     if (!micStream) micStream = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true, noiseSuppression:true, autoGainControl:true}});
   } catch (e) {
@@ -283,6 +295,7 @@ function talkEnd(){
   try { srcNode.disconnect(); proc.disconnect(); } catch (e) {}
   ptt.classList.remove('on');
   tstat.textContent = 'Sent. Hold again to talk.';
+  if (listening && micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
   // release the microphone after 60 s without talking
   idleTimer = setTimeout(() => { if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; } }, 60000);
 }
@@ -291,6 +304,92 @@ ptt.addEventListener('pointerdown', e => { pressed = true; ptt.setPointerCapture
 ptt.addEventListener('pointerup', () => { pressed = false; talkEnd(); });
 ptt.addEventListener('pointercancel', () => { pressed = false; talkEnd(); });
 ptt.addEventListener('contextmenu', e => e.preventDefault());
+
+// ---------- Listen (device microphone -> phone) ----------
+let listening = false, listenKeep = null, listenClock = null, listenT0 = 0, nextTime = 0, lvlDecay = null;
+const ULAW = new Float32Array(256);
+for (let u = 0; u < 256; u++) {                 // mu-law -> linear table
+  const x = ~u & 0xFF, sign = x & 0x80, exp = (x >> 4) & 7, man = x & 0x0F;
+  let s = ((man << 3) + 0x84) << exp; s -= 0x84;
+  ULAW[u] = (sign ? -s : s) / 32768;
+}
+
+function getCtx(){
+  if (!actx) actx = new (window.AudioContext || window.webkitAudioContext)();
+  return actx;
+}
+
+function toggleListen(){ listening ? stopListen() : startListen(); }
+
+async function startListen(){
+  if (!(client && client.connected && devOnline)) { lstat.textContent = 'Device is not online.'; return; }
+  try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (e) {}
+  const ctx = getCtx();
+  try { await ctx.resume(); } catch (e) {}
+  listening = true;
+  nextTime = 0;
+  client.subscribe(T_LISTEN);
+  client.publish(T_CMD, JSON.stringify({cmd:'listen', on:1}));
+  listenKeep = setInterval(() => { if (client && client.connected) client.publish(T_CMD, JSON.stringify({cmd:'listen', on:1})); }, 5000);
+  listenT0 = Date.now();
+  lsn.classList.add('on');
+  lsn.innerHTML = '&#127911; Listen: ON';
+  lstat.textContent = 'Connecting to the microphone...';
+  listenClock = setInterval(() => {
+    const t = Math.floor((Date.now() - listenT0) / 1000);
+    lstat.textContent = 'Listening ' + Math.floor(t / 60) + ':' + String(t % 60).padStart(2, '0') + ' - tap to stop';
+  }, 1000);
+}
+
+function stopListen(){
+  listening = false;
+  clearInterval(listenKeep); clearInterval(listenClock);
+  if (client && client.connected) {
+    client.publish(T_CMD, JSON.stringify({cmd:'listen', on:0}));
+    client.unsubscribe(T_LISTEN);
+  }
+  lsn.classList.remove('on');
+  lsn.innerHTML = '&#127911; Listen: OFF';
+  lstat.textContent = 'Tap to hear around the device. Tap again to stop.';
+  lvl.style.width = '0';
+}
+
+// one 0.2 s piece of sound from the device: decode, resample, schedule
+function playPiece(s){
+  if (!listening || !s.startsWith('D:')) return;
+  const ctx = getCtx();
+  const bin = atob(s.slice(2)), n = bin.length;
+  const f = new Float32Array(n);
+  let peak = 0;
+  for (let i = 0; i < n; i++) { f[i] = ULAW[bin.charCodeAt(i)]; peak = Math.max(peak, Math.abs(f[i])); }
+
+  const up = ctx.sampleRate / 8000, outLen = Math.floor(n * up);
+  const buf = ctx.createBuffer(1, outLen, ctx.sampleRate);
+  const d = buf.getChannelData(0);
+  for (let j = 0; j < outLen; j++) {
+    const t = j / up, i0 = Math.floor(t), fr = t - i0;
+    const a = f[i0], b = f[Math.min(i0 + 1, n - 1)];
+    d[j] = a + (b - a) * fr;
+  }
+  const now = ctx.currentTime;
+  if (nextTime < now + 0.05) nextTime = now + 0.35;   // (re)start with a small safety buffer
+  if (nextTime - now > 1.5) return;                     // too far behind: skip to catch up
+  const src = ctx.createBufferSource();
+  src.buffer = buf;
+  src.connect(ctx.destination);
+  src.start(nextTime);
+  nextTime += outLen / ctx.sampleRate;
+
+  lvl.style.width = Math.min(100, Math.round(peak * 300)) + '%';
+  clearTimeout(lvlDecay);
+  lvlDecay = setTimeout(() => { lvl.style.width = '0'; }, 400);
+}
+
+// keep the button in step with the device (e.g. if it stopped by itself)
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && listening && client && client.connected)
+    client.publish(T_CMD, JSON.stringify({cmd:'listen', on:1}));
+});
 
 // countdown while enrolling
 setInterval(() => { if (enrollEnd) render(); }, 1000);
